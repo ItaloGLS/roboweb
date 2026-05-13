@@ -1,0 +1,116 @@
+import unittest
+
+from main import RoboVarre
+
+
+class FakeScraper:
+    def __init__(self, name, results):
+        self.name = name
+        self._results = results
+
+    def scrape(self):
+        return list(self._results)
+
+
+class FakeAI:
+    def __init__(self, results=None, error=None, raise_error=False):
+        self.results = results or []
+        self.last_error = error
+        self.raise_error = raise_error
+        self.client = object()
+        self.enriquecer_calls = 0
+        self.available = True
+
+    def enriquecer_tema(self, tema):
+        self.enriquecer_calls += 1
+        return f"{tema} (machine learning OR inteligência artificial)"
+
+    def is_available(self):
+        if not self.available:
+            self.last_error = self.last_error or "Gemini indisponível; exibindo resultados dos scrapers disponíveis."
+            return False
+        return True
+
+    def busca_ativa_global_sync(self, tema, only_open=True):
+        if self.raise_error:
+            raise RuntimeError("falha ia")
+        return list(self.results)
+
+
+class RoboVarreTest(unittest.IsolatedAsyncioTestCase):
+    async def test_scrape_todos_portais_expands_theme_once(self):
+        robo = RoboVarre(api_key=None)
+        robo.ai = FakeAI()
+        robo.scrapers = [
+            FakeScraper("Portal A", [{"title": "Chamada de Inteligência Artificial", "description": "machine learning"}]),
+            FakeScraper("Portal B", [{"title": "Evento de Machine Learning Aplicada", "description": "pesquisa"}]),
+        ]
+
+        resultados = await robo.scrape_todos_portais("inteligência artificial")
+
+        self.assertGreaterEqual(len(resultados), 1)
+        self.assertEqual(robo.ai.enriquecer_calls, 1)
+
+    async def test_run_combines_scrapers_and_ai_results(self):
+        robo = RoboVarre(api_key=None)
+        robo.ai = FakeAI(
+            results=[
+                {
+                    "title": "Conferencia IA",
+                    "link": "https://ia.example.com",
+                    "source": "Web Intelligence",
+                    "esta_aberto": True,
+                    "status_detalhado": "Aberto",
+                    "is_ai": True,
+                }
+            ]
+        )
+        robo.scrapers = [
+            FakeScraper(
+                "Portal A",
+                [{"title": "Chamada Local de IA", "link": "https://local.example.com", "description": "machine learning"}],
+            )
+        ]
+
+        resultados = await robo.run("ia", True)
+        titulos = {evento["title"] for evento in resultados}
+
+        self.assertIn("Conferencia IA", titulos)
+        self.assertIn("Chamada Local de IA", titulos)
+
+    async def test_run_keeps_scraper_results_when_ai_fails(self):
+        robo = RoboVarre(api_key=None)
+        robo.ai = FakeAI(raise_error=True)
+        robo.scrapers = [
+            FakeScraper(
+                "Portal A",
+                [{"title": "Chamada Local", "link": "https://local.example.com", "description": "pesquisa"}],
+            )
+        ]
+
+        resultados = await robo.run("pesquisa", True)
+
+        self.assertEqual(len(resultados), 1)
+        self.assertEqual(resultados[0]["title"], "Chamada Local")
+        self.assertIn("falha ia", robo.last_warning.lower())
+
+    async def test_run_uses_only_scrapers_when_ai_is_unavailable(self):
+        robo = RoboVarre(api_key=None)
+        robo.ai = FakeAI(error="Gemini indisponível; exibindo resultados dos scrapers disponíveis.")
+        robo.ai.available = False
+        robo.scrapers = [
+            FakeScraper(
+                "Portal A",
+                [{"title": "Chamada Local", "link": "https://local.example.com", "description": "pesquisa"}],
+            )
+        ]
+
+        resultados = await robo.run("pesquisa", True)
+
+        self.assertEqual(len(resultados), 1)
+        self.assertEqual(resultados[0]["title"], "Chamada Local")
+        self.assertIn("scrapers", robo.last_warning.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

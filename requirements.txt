@@ -1,0 +1,181 @@
+import os
+import google.genai as genai
+from google.genai import types
+from dotenv import load_dotenv
+import logging
+import json
+import time
+import re
+
+load_dotenv()
+
+# Set up logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+EXPANSOES = {
+    "mulheres": "mulheres OR WIE OR 'Women in Engineering' OR 'Women in Computing' OR WIT OR gênero OR diversidade OR STEM",
+    "agro":     "agroecologia OR agronomia OR CONNEPI OR ciências agrárias OR agropecuária",
+    "ia":       "inteligência artificial OR machine learning OR deep learning OR BRACIS OR ENIAC OR KDMILE",
+    "educação": "educação OR EduComp OR SBIE OR WIE OR CBIE OR ensino",
+    "saude":    "saúde OR telemedicina OR SBCAS OR bioinformática OR saúde digital",
+}
+
+class AIProcessor:
+    cooldown_until = 0.0
+
+    def __init__(self, api_key=None):
+        self.api_key = api_key or os.getenv("GOOGLE_API_KEY")
+        self.client = None
+        self.last_error = None
+        if self.api_key:
+            try:
+                self.client = genai.Client(api_key=self.api_key)
+                logging.info("AI Model (google-genai) initialized successfully.")
+            except Exception as e:
+                logging.error(f"Failed to initialize AI Client: {e}")
+        else:
+            logging.warning("No GOOGLE_API_KEY found. AI features will be disabled.")
+
+    def enriquecer_tema(self, tema: str) -> str:
+        """Expands the theme for better search coverage."""
+        tema_lower = tema.lower()
+        
+        # Busca por substrings nas chaves para ver se o tema já é uma das categorias conhecidas
+        for chave, expansao in EXPANSOES.items():
+            if chave in tema_lower:
+                # Se o tema já for uma expansão (contém termos técnicos), não adiciona mais
+                termos_expansao = expansao.lower().replace("'", "").split(" or ")
+                if any(t.strip() in tema_lower for t in termos_expansao):
+                    return tema
+                return f"{tema} ({expansao})"
+        
+        return tema
+
+    def is_available(self) -> bool:
+        if not self.client:
+            self.last_error = "Gemini não foi inicializado. Exibindo resultados dos scrapers disponíveis."
+            return False
+        if time.time() < AIProcessor.cooldown_until:
+            self.last_error = "Gemini temporariamente em espera por limite de taxa; exibindo resultados dos scrapers disponíveis."
+            return False
+        return True
+
+    def _extrair_payload_json(self, texto: str) -> dict:
+        conteudo = re.sub(r"```json|```", "", texto or "").strip()
+        if not conteudo:
+            raise ValueError("Resposta vazia da IA.")
+
+        try:
+            return json.loads(conteudo)
+        except json.JSONDecodeError:
+            match = re.search(r"\{[\s\S]*\}", conteudo)
+            if not match:
+                raise ValueError("A IA nao retornou um JSON valido.")
+            return json.loads(match.group(0))
+
+    def busca_ativa_global_sync(self, tema: str, only_open: bool = True) -> list[dict]:
+        """Versão síncrona para ser executada em thread."""
+        self.last_error = None
+        if not self.is_available():
+            return []
+
+        criterio_status = (
+            "Retorne apenas eventos com submissao aberta no momento."
+            if only_open
+            else "Voce tambem pode incluir eventos com submissao futura ou status ainda nao confirmado."
+        )
+
+        prompt = f"""
+        Você é um agente de pesquisa acadêmica internacional. Sua tarefa é encontrar eventos (conferências, simpósios, workshops) com submissões ABERTAS para 2026.
+        
+        TEMA DE PESQUISA: {tema}
+        
+        INSTRUÇÕES DE BUSCA:
+        1. Use o Google Search para encontrar o site oficial dos eventos relacionados ao tema acima.
+        2. Foque em conferências de renome (IEEE, ACM, SBC, Springer) e eventos acadêmicos legítimos.
+        3. Procure especificamente por "Call for Papers" ou "Submissions" para 2026.
+        
+        TERMOS SUGERIDOS:
+        - "call for papers {tema} 2026"
+        - "submission deadline {tema} conference 2026"
+        - "{tema} symposium 2026 open"
+        
+        Retorne um JSON seguindo este formato rigorosamente:
+        {{
+          "eventos": [
+            {{
+              "nome": "Nome completo do evento",
+              "sigla": "SIGLA",
+              "area": "Área de pesquisa",
+              "deadline_submissao": "DD/MM/AAAA",
+              "data_evento": "Mês/Ano ou período",
+              "local": "Cidade, País ou Online",
+              "url": "URL oficial do evento",
+              "organizador": "Ex: IEEE, ACM, SBC",
+              "qualis": "A1/A2/B1 ou null",
+              "descricao": "Resumo de 1 frase sobre o foco do evento",
+              "status_submissao": "aberto|fechado|a confirmar"
+            }}
+          ]
+        }}
+        
+        REGRAS:
+        - {criterio_status}
+        - Mínimo 5, máximo 20 resultados.
+        - Se não encontrar nada para 2026, procure por chamadas permanentes relacionadas ao tema.
+        - Retorne APENAS o JSON.
+        """
+        for tentativa in range(1):
+            try:
+                response = self.client.models.generate_content(
+                    model="gemini-2.0-flash",
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        tools=[types.Tool(google_search=types.GoogleSearch())],
+                        temperature=0.1,
+                    )
+                )
+                payload = self._extrair_payload_json(response.text)
+                eventos_raw = payload.get("eventos", [])
+                
+                eventos_normalizados = []
+                for e in eventos_raw:
+                    status_submissao = str(e.get("status_submissao", "aberto")).strip().lower()
+                    esta_aberto = status_submissao == "aberto"
+                    evento = {
+                        "title": e.get("nome", e.get("sigla", "Evento sem nome")),
+                        "link": e.get("url", "#"),
+                        "prazo": e.get("deadline_submissao", "Ver site"),
+                        "local": e.get("local", "Brasil / Online"),
+                        "resumo": e.get("descricao", ""),
+                        "status_detalhado": status_submissao.title(),
+                        "esta_aberto": esta_aberto,
+                        "source": "Web Intelligence",
+                        "relevancia": "Alta",
+                        "categoria": e.get("area", "Acadêmico"),
+                        "publico": e.get("organizador", "Pesquisadores"),
+                        "is_ai": True,
+                        "foi_pesquisado_web": True,
+                    }
+                    eventos_normalizados.append(evento)
+                
+                logging.info(f"Busca global retornou {len(eventos_normalizados)} eventos para '{tema}'")
+                return eventos_normalizados
+
+            except Exception as e:
+                if "429" in str(e) or "503" in str(e):
+                    AIProcessor.cooldown_until = time.time() + 600
+                    logging.warning("Erro temporário (Rate Limit/Busy) — ativando cooldown de 10 minutos.")
+                    self.last_error = "Gemini temporariamente indisponível; exibindo resultados dos scrapers disponíveis."
+                    break
+                else:
+                    logging.error(f"Erro Gemini: {e}")
+                    self.last_error = f"Erro Gemini: {e}"
+                    break
+        if self.last_error is None:
+            self.last_error = "Gemini indisponível ou em limite de taxa no momento. Tente novamente em instantes."
+        return []
+
+    async def busca_ativa_global(self, tema: str, only_open: bool = True) -> list[dict]:
+        """Wrapper assíncrono que roda a busca síncrona em uma thread."""
+        return await asyncio.to_thread(self.busca_ativa_global_sync, tema, only_open)

@@ -1,0 +1,41 @@
+import unittest
+from unittest.mock import Mock, patch
+
+from scraper import DuckDuckGoCfpScraper
+
+
+DUCKDUCKGO_HTML = """
+<html>
+  <body>
+    <div class="result">
+      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Flawcc2026">LAWCC2026: CALL FOR PAPERS</a>
+      <a class="result__snippet">LAWCC 2026 will be held in September 2026. Submission deadline 31 March 2026.</a>
+    </div>
+    <div class="result">
+      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdictionary.example%2Fwomen">women - dictionary</a>
+      <a class="result__snippet">dictionary entry for women</a>
+    </div>
+  </body>
+</html>
+"""
+
+
+class DuckDuckGoCfpScraperTest(unittest.TestCase):
+    def test_scrape_extracts_academic_results(self):
+        scraper = DuckDuckGoCfpScraper()
+        response = Mock()
+        response.text = DUCKDUCKGO_HTML
+        response.raise_for_status = Mock()
+
+        with patch.object(scraper, "get", return_value=response):
+            resultados = scraper.scrape("mulheres")
+
+        self.assertEqual(len(resultados), 1)
+        self.assertEqual(resultados[0]["title"], "LAWCC2026: CALL FOR PAPERS")
+        self.assertEqual(resultados[0]["link"], "https://example.org/lawcc2026")
+        self.assertEqual(resultados[0]["status_detalhado"], "Aberto")
+        self.assertIn("31 March 2026", resultados[0]["prazo"])
+
+
+if __name__ == "__main__":
+    unittest.main()

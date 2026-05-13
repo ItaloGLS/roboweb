@@ -1,0 +1,258 @@
+import os
+import pandas as pd
+import asyncio
+import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
+from scraper import (
+    DuckDuckGoCfpScraper,
+    FacepeScraper,
+    CnpqScraper,
+    IfpeScraper,
+    EducompScraper,
+    ConnepiScraper,
+)
+from ai_processor import AIProcessor
+
+# Logging setup
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+executor = ThreadPoolExecutor(max_workers=5)
+
+class RoboVarre:
+    def __init__(self, api_key=None):
+        self.scrapers = [
+            DuckDuckGoCfpScraper(),
+            FacepeScraper(), 
+            CnpqScraper(), 
+            IfpeScraper(), 
+            EducompScraper(),
+            ConnepiScraper()
+        ]
+        self.ai = AIProcessor(api_key=api_key)
+        self.results = []
+        self.last_warning = None
+
+    def _construir_termos_busca(self, tema: str | None) -> tuple[set[str], list[str]]:
+        if not tema or tema.lower() == "geral":
+            return set(), []
+
+        expansao = self.ai.enriquecer_tema(tema).lower()
+        termos_expandidos = (
+            expansao.replace("(", "")
+            .replace(")", "")
+            .replace("'", "")
+            .replace(" or ", "|")
+            .split("|")
+        )
+        palavras_chave = [p.strip() for p in tema.lower().split() if len(p.strip()) > 2]
+        todos_termos = {t.strip() for t in termos_expandidos if len(t.strip()) > 2}
+        todos_termos.update(palavras_chave)
+        return todos_termos, palavras_chave
+
+    def _filtrar_por_tema(
+        self,
+        resultados: list[dict],
+        todos_termos: set[str],
+        palavras_chave: list[str],
+    ) -> list[dict]:
+        if not todos_termos:
+            return resultados
+
+        filtrados = []
+        padrao = re.compile(r"\b(" + "|".join(map(re.escape, todos_termos)) + r")\b", re.IGNORECASE)
+        palavras_importantes = [p for p in palavras_chave if len(p) > 3]
+
+        for evento in resultados:
+            if evento.get("foi_pesquisado_web"):
+                filtrados.append(evento)
+                continue
+
+            texto = " ".join(
+                [
+                    str(evento.get("title", "")),
+                    str(evento.get("description", "")),
+                    str(evento.get("resumo", "")),
+                    str(evento.get("categoria", "")),
+                ]
+            ).lower()
+
+            if len(palavras_chave) >= 2 and any(p in texto for p in palavras_importantes):
+                filtrados.append(evento)
+                continue
+
+            if padrao.search(texto):
+                filtrados.append(evento)
+
+        return filtrados
+
+    def _normalizar_evento(self, evento: dict, source_padrao: str | None = None) -> dict:
+        titulo = evento.get("title") or evento.get("nome") or "Evento sem nome"
+        link = (evento.get("link") or evento.get("url") or "#").strip()
+        descricao = evento.get("description") or evento.get("descricao") or evento.get("resumo") or ""
+
+        return {
+            "title": titulo.strip(),
+            "link": link,
+            "description": descricao.strip(),
+            "prazo": evento.get("prazo", evento.get("deadline_submissao", "Ver site")),
+            "local": evento.get("local", "Ver edital"),
+            "resumo": evento.get("resumo", evento.get("descricao", "")),
+            "status_detalhado": evento.get(
+                "status_detalhado",
+                "Aberto" if evento.get("esta_aberto", True) else "Fechado",
+            ),
+            "esta_aberto": evento.get("esta_aberto", True),
+            "source": evento.get("source", source_padrao or "Portal Acadêmico"),
+            "relevancia": evento.get("relevancia"),
+            "categoria": evento.get("categoria", evento.get("area")),
+            "publico": evento.get("publico", evento.get("organizador")),
+            "is_ai": evento.get("is_ai", False),
+            "link_atualizado": evento.get("link_atualizado"),
+            "foi_pesquisado_web": evento.get("foi_pesquisado_web", False),
+        }
+
+    async def scrape_todos_portais(self, tema: str = None):
+        """Executa todos os scrapers em paralelo e filtra pelo tema."""
+        loop = asyncio.get_running_loop()
+        todos_termos, palavras_chave = self._construir_termos_busca(tema)
+
+        def run_scraper(scraper):
+            try:
+                try:
+                    resultados = scraper.scrape(tema)
+                except TypeError:
+                    resultados = scraper.scrape()
+                resultados_normalizados = [
+                    self._normalizar_evento(resultado, scraper.name) for resultado in resultados
+                ]
+                return self._filtrar_por_tema(resultados_normalizados, todos_termos, palavras_chave)
+            except Exception as e:
+                logging.error(f"Erro no scraper {scraper.name}: {e}")
+                return []
+
+        tarefas = [loop.run_in_executor(executor, run_scraper, s) for s in self.scrapers]
+        resultados = await asyncio.gather(*tarefas, return_exceptions=True)
+        
+        eventos = []
+        nomes = [s.name for s in self.scrapers]
+        for nome, resultado in zip(nomes, resultados):
+            if isinstance(resultado, Exception):
+                logging.warning(f"Scraper {nome} falhou: {resultado}")
+            else:
+                logging.info(f"Scraper {nome} retornou {len(resultado)} eventos após filtragem.")
+                eventos.extend(resultado)
+        return eventos
+
+    def deduplicar_e_filtrar(self, eventos: list[dict], apenas_abertos: bool) -> list[dict]:
+        """Deduplica por URL/Título e aplica filtros de integridade científica."""
+        logging.info(f"Iniciando deduplicação e filtragem de {len(eventos)} eventos.")
+        vistos_url = set()
+        vistos_titulo = set()
+        unicos = []
+        descartados_duplicados = 0
+        descartados_nao_academicos = 0
+        descartados_nao_abertos = 0
+
+        for evento in eventos:
+            # Se o evento vem da IA, confiamos na relevância e pulamos filtros de palavra-chave/ruído
+            if evento.get("is_ai"):
+                unicos.append(evento)
+                vistos_url.add(evento.get("link", "").strip().lower())
+                continue
+
+            url = evento.get("link", evento.get("url", "")).strip().lower()
+            titulo = evento.get("title", evento.get("nome", "")).strip().lower()[:50]
+
+            if (url and url in vistos_url) or (titulo and titulo in vistos_titulo):
+                descartados_duplicados += 1
+                continue
+
+            if url: vistos_url.add(url)
+            if titulo: vistos_titulo.add(titulo)
+
+            # Filtro acadêmico: descartar ruído
+            texto_analise = (evento.get("description", "") + evento.get("title", "")).lower()
+            palavras_ruido = ["concurso público", "licitação", "pregão", "processo seletivo rh", "vagas clt"]
+            if any(p in texto_analise for p in palavras_ruido):
+                logging.info(f"Descartado (não acadêmico): {evento.get('title', '')[:50]}")
+                descartados_nao_academicos += 1
+                continue
+
+            # Check openness if requested
+            if apenas_abertos and not evento.get('esta_aberto', True):
+                logging.info(f"Descartado (não aberto): {evento.get('title', '')[:50]}")
+                descartados_nao_abertos += 1
+                continue
+
+            unicos.append(evento)
+        
+        logging.info(f"Deduplicação e filtragem concluídas:")
+        logging.info(f"  - Duplicados descartados: {descartados_duplicados}")
+        logging.info(f"  - Não acadêmicos descartados: {descartados_nao_academicos}")
+        logging.info(f"  - Não abertos descartados (se aplicável): {descartados_nao_abertos}")
+        logging.info(f"  - Eventos únicos restantes: {len(unicos)}")
+
+        return unicos
+
+    async def run(self, tema: str, apenas_abertos: bool) -> list[dict]:
+        """Executa scrapers locais e busca ativa por IA, com fallback resiliente."""
+        logging.info(f"Iniciando RoboVarre 2.0 - Busca: {tema}")
+        self.last_warning = None
+
+        scraper_task = asyncio.create_task(self.scrape_todos_portais(tema))
+        ai_resultados = []
+
+        if self.ai.is_available():
+            try:
+                ai_resultados = await asyncio.wait_for(
+                    asyncio.to_thread(self.ai.busca_ativa_global_sync, tema, apenas_abertos),
+                    timeout=90.0,
+                )
+            except asyncio.TimeoutError:
+                logging.warning("Timeout da busca por IA. Mantendo resultados dos scrapers.")
+                self.last_warning = "A busca da IA excedeu o tempo limite; exibindo resultados dos scrapers disponíveis."
+            except Exception as e:
+                logging.error(f"Erro na busca por IA: {e}")
+                self.last_warning = f"Erro na busca por IA: {e}"
+        else:
+            self.last_warning = self.ai.last_error
+
+        try:
+            scraper_resultados = await scraper_task
+        except Exception as e:
+            logging.error(f"Erro na busca dos scrapers: {e}")
+            scraper_resultados = []
+            if not self.last_warning:
+                self.last_warning = f"Erro nos scrapers locais: {e}"
+
+        resultados_combinados = scraper_resultados + [
+            self._normalizar_evento(evento, "Web Intelligence") for evento in ai_resultados
+        ]
+
+        self.results = self.deduplicar_e_filtrar(resultados_combinados, apenas_abertos)
+        if not self.results and self.ai.last_error and not self.last_warning:
+            self.last_warning = self.ai.last_error
+
+        logging.info(
+            "Busca finalizada. %s eventos combinados encontrados (%s scrapers, %s IA).",
+            len(self.results),
+            len(scraper_resultados),
+            len(ai_resultados),
+        )
+        return self.results
+
+    def save_to_csv(self, filename="editais_encontrados.csv"):
+        if not self.results: return
+        pd.DataFrame(self.results).to_csv(filename, index=False, encoding='utf-8-sig')
+
+if __name__ == "__main__":
+    # Teste rápido via terminal
+    async def test():
+        api_key = os.getenv("GOOGLE_API_KEY")
+        robo = RoboVarre(api_key=api_key)
+        res = await robo.run(tema="mulheres", apenas_abertos=True)
+        for i, e in enumerate(res, 1):
+            print(f"{i}. {e.get('title')} - {e.get('link')}")
+
+    asyncio.run(test())

@@ -1,0 +1,512 @@
+import requests
+from bs4 import BeautifulSoup
+from abc import ABC, abstractmethod
+from datetime import datetime
+import logging
+import re
+import urllib3
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+
+# Suppress only the single InsecureRequestWarning from urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    )
+}
+
+class BaseScraper(ABC):
+    def __init__(self, name, url):
+        self.name = name
+        self.url = url
+        self.blacklist = [
+            'resultado preliminar', 'resultado final', 'homologação', 
+            'lista de espera', 'convocação', 'concurso público', 
+            'servidor', 'cargo', 'vagas', 'vestibular', 'sisu',
+            'resultado da seleção', 'lista de aprovados', 'especialização',
+            'processo seletivo', 'curso de'
+        ]
+
+    def is_valid_title(self, title):
+        """Filters out titles that are just results/homologations."""
+        title_lower = title.lower()
+        return not any(word in title_lower for word in self.blacklist)
+
+    def get(self, url, timeout=30, **kwargs):
+        headers = kwargs.pop("headers", DEFAULT_HEADERS)
+        return requests.get(url, headers=headers, timeout=timeout, **kwargs)
+
+    @staticmethod
+    def clean_text(text):
+        return re.sub(r"\s+", " ", (text or "")).strip()
+
+    @abstractmethod
+    def scrape(self):
+        pass
+
+
+class DuckDuckGoCfpScraper(BaseScraper):
+    CURATED_SOURCES = {
+        "mulheres": [
+            "https://clei.org/en/2026/02/22/lawcc2026-call-for-papers/",
+            "https://incowoco.com/call-for-papers/",
+            "https://womenstudies.info/call-for-papers/",
+            "https://econf.co/icgws2026/cfp.html",
+            "https://womenconference.co/call-for-papers-2026/",
+        ],
+        "women": [
+            "https://clei.org/en/2026/02/22/lawcc2026-call-for-papers/",
+            "https://incowoco.com/call-for-papers/",
+            "https://womenstudies.info/call-for-papers/",
+            "https://econf.co/icgws2026/cfp.html",
+            "https://womenconference.co/call-for-papers-2026/",
+        ],
+    }
+
+    def __init__(self):
+        super().__init__("DuckDuckGo CFP", "https://duckduckgo.com/html/")
+        self.current_year = datetime.now().year
+
+    def _resolve_curated_sources(self, tema):
+        tema_limpo = self.clean_text(tema or "").lower()
+        if "mulher" in tema_limpo or "women" in tema_limpo:
+            return self.CURATED_SOURCES["mulheres"]
+        return []
+
+    def _build_queries(self, tema=None):
+        tema_limpo = self.clean_text(tema or "computação").lower()
+        if "mulher" in tema_limpo or "women" in tema_limpo:
+            return [
+                f"women in computing call for papers {self.current_year}",
+                f"women in engineering call for papers {self.current_year}",
+                f"latin american women in computing call for papers {self.current_year}",
+            ]
+        if tema_limpo in {"geral", "computação", "computacao", ""}:
+            return [
+                f"computer science call for papers {self.current_year}",
+                f"software engineering call for papers {self.current_year}",
+                f"artificial intelligence call for papers {self.current_year}",
+            ]
+        return [
+            f"{tema_limpo} call for papers conference {self.current_year}",
+            f"{tema_limpo} workshop symposium submissions {self.current_year}",
+            f"{tema_limpo} call for papers {self.current_year + 1}",
+        ]
+
+    @staticmethod
+    def _decode_duckduckgo_link(link):
+        if not link:
+            return ""
+        if link.startswith("//"):
+            link = "https:" + link
+
+        parsed = urlparse(link)
+        if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
+            destino = parse_qs(parsed.query).get("uddg", [""])[0]
+            if destino:
+                return unquote(destino)
+        return link
+
+    def _is_relevant_result(self, title, snippet):
+        texto = f"{title} {snippet}".lower()
+        academic_keywords = [
+            "call for papers",
+            "conference",
+            "symposium",
+            "workshop",
+            "congress",
+            "forum",
+            "submissions",
+            "submission deadline",
+            "important dates",
+            "paper",
+        ]
+        excluded_keywords = [
+            "dictionary",
+            "cambridge",
+            "wikipedia",
+            "loja",
+            "shopping",
+            "translation",
+            "tradução",
+        ]
+
+        return any(keyword in texto for keyword in academic_keywords) and not any(
+            keyword in texto for keyword in excluded_keywords
+        )
+
+    def _infer_open_status(self, title, snippet):
+        texto = f"{title} {snippet}".lower()
+        closed_hints = ["closed", "encerrado", "fechado", "deadline passed", "submissions closed"]
+        open_hints = [
+            "call for papers",
+            "submission",
+            "submissions",
+            "deadline",
+            "important dates",
+            "now open",
+            "open",
+        ]
+
+        if any(hint in texto for hint in closed_hints):
+            return False, "Fechado"
+        if any(hint in texto for hint in open_hints):
+            return True, "Aberto"
+        return True, "Aberto"
+
+    @staticmethod
+    def _extract_deadline(texto):
+        texto = texto or ""
+        patterns = [
+            r"\b\d{1,2}/\d{1,2}/\d{4}\b",
+            r"\b\d{1,2}-\d{1,2}-\d{4}\b",
+            r"\b\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|"
+            r"January|February|March|April|June|July|August|September|October|November|December)"
+            r"\s+\d{4}\b",
+            r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|"
+            r"January|February|March|April|June|July|August|September|October|November|December)"
+            r"\s+\d{4}\b",
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, texto, re.IGNORECASE)
+            if match:
+                return match.group(0)
+        return "Ver site"
+
+    def _build_curated_event(self, url, html):
+        soup = BeautifulSoup(html, "html.parser")
+        title = self.clean_text(
+            (soup.title.get_text(" ", strip=True) if soup.title else "")
+            or (soup.find("h1").get_text(" ", strip=True) if soup.find("h1") else "")
+        )
+        paragraphs = [
+            self.clean_text(p.get_text(" ", strip=True))
+            for p in soup.find_all(["p", "li"], limit=20)
+            if self.clean_text(p.get_text(" ", strip=True))
+        ]
+        snippet = " ".join(paragraphs[:4])
+        page_text = self.clean_text(soup.get_text(" ", strip=True))
+
+        if not title:
+            return None
+        if not self._is_relevant_result(title, snippet or page_text):
+            return None
+
+        esta_aberto, status = self._infer_open_status(title, page_text)
+        return {
+            "source": self.name,
+            "title": title[:180],
+            "link": url,
+            "description": (snippet or title)[:500],
+            "resumo": (snippet or title)[:300],
+            "prazo": self._extract_deadline(page_text),
+            "status_detalhado": status,
+            "esta_aberto": esta_aberto,
+            "categoria": "Conferencia / Call for Papers",
+            "publico": "Pesquisadores",
+            "relevancia": "Alta",
+            "foi_pesquisado_web": True,
+        }
+
+    def _scrape_curated_sources(self, tema):
+        resultados = []
+        vistos = set()
+
+        for url in self._resolve_curated_sources(tema):
+            try:
+                response = self.get(url, timeout=20)
+                response.raise_for_status()
+                evento = self._build_curated_event(url, response.text)
+                if not evento:
+                    continue
+                chave = (evento["title"].lower(), evento["link"].lower())
+                if chave in vistos:
+                    continue
+                vistos.add(chave)
+                resultados.append(evento)
+            except Exception as e:
+                logging.error("Error scraping curated source '%s': %s", url, e)
+
+        return resultados
+
+    def scrape(self, tema=None):
+        logging.info("Scraping %s for theme '%s'...", self.name, tema or "geral")
+        resultados = self._scrape_curated_sources(tema)
+        vistos = {(item["title"].lower(), item["link"].lower()) for item in resultados}
+        if len(resultados) >= 5:
+            return resultados
+
+        for query in self._build_queries(tema):
+            try:
+                response = self.get(f"{self.url}?q={quote_plus(query)}", timeout=20)
+                response.raise_for_status()
+                soup = BeautifulSoup(response.text, "html.parser")
+
+                for item in soup.select(".result"):
+                    link_tag = item.select_one("a.result__a") or item.select_one(".result__title a")
+                    snippet_tag = item.select_one(".result__snippet")
+                    title = self.clean_text(link_tag.get_text(" ", strip=True) if link_tag else "")
+                    link = self._decode_duckduckgo_link(link_tag.get("href") if link_tag else "")
+                    snippet = self.clean_text(snippet_tag.get_text(" ", strip=True) if snippet_tag else "")
+
+                    if not title or not link:
+                        continue
+                    if not self.is_valid_title(title):
+                        continue
+                    if not self._is_relevant_result(title, snippet):
+                        continue
+
+                    identificador = (title.lower(), link.lower())
+                    if identificador in vistos:
+                        continue
+                    vistos.add(identificador)
+
+                    esta_aberto, status = self._infer_open_status(title, snippet)
+                    resultados.append(
+                        {
+                            "source": self.name,
+                            "title": title,
+                            "link": link,
+                            "description": snippet or title,
+                            "resumo": snippet,
+                            "prazo": self._extract_deadline(f"{title}. {snippet}"),
+                            "status_detalhado": status,
+                            "esta_aberto": esta_aberto,
+                            "categoria": "Conferencia / Call for Papers",
+                            "publico": "Pesquisadores",
+                            "relevancia": "Alta",
+                            "foi_pesquisado_web": True,
+                        }
+                    )
+                    if len(resultados) >= 12:
+                        return resultados
+            except Exception as e:
+                logging.error("Error scraping %s query '%s': %s", self.name, query, e)
+                if "403" in str(e):
+                    break
+
+        return resultados
+
+class FacepeScraper(BaseScraper):
+    def __init__(self):
+        super().__init__("FACEPE", "https://www.facepe.br/editais/todos/")
+
+    def scrape(self):
+        logging.info(f"Scraping {self.name}...")
+        try:
+            response = requests.get(self.url, timeout=30)
+            response.raise_for_status()
+            soup = BeautifulSoup(response.content, 'html.parser')
+            
+            editais = []
+            for item in soup.find_all(['div', 'p']):
+                text = item.get_text(separator=' ', strip=True)
+                if any(kw in text.lower() for kw in ['chamada', 'pesquisa', 'tecnologia', 'inovação']) and self.is_valid_title(text):
+                    link_tag = item.find('a', href=True) or item.find_next('a', href=True)
+                    
+                    link = link_tag['href'] if link_tag else self.url
+                    
+                    title = text.split('\n')[0].strip()
+                    if len(title) > 200: title = title[:197] + "..."
+                    
+                    editais.append({
+                        'source': self.name,
+                        'title': title,
+                        'link': link,
+                        'description': text
+                    })
+            
+            unique_editais = {e['title']: e for e in editais}.values()
+            return list(unique_editais)
+        except Exception as e:
+            logging.error(f"Error scraping {self.name}: {e}")
+            return []
+
+class CnpqScraper(BaseScraper):
+    def __init__(self):
+        super().__init__("CNPq", "https://www.gov.br/cnpq/pt-br/chamadas/abertas-para-submissao")
+
+    def scrape(self):
+        logging.info(f"Scraping {self.name} from the correct modern portal...")
+        try:
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+            }
+            response = requests.get(self.url, headers=headers, timeout=30)
+            response.raise_for_status()
+            soup = BeautifulSoup(response.content, 'html.parser')
+            
+            editais = []
+            # On this page, each call is usually in a specific container
+            for item in soup.find_all(['div', 'article'], class_=lambda x: x and ('chamada' in x.lower() or 'item' in x.lower())):
+                title_tag = item.find(['h2', 'h3'])
+                if title_tag:
+                    title = title_tag.get_text(strip=True)
+                    link_tag = item.find('a', href=True)
+                    link = link_tag['href'] if link_tag else self.url
+                    if not link.startswith('http'):
+                        link = "https://www.gov.br" + link
+                    
+                    description_tag = item.find('p')
+                    description = description_tag.get_text(strip=True) if description_tag else title
+
+                    if ('chamada' in title.lower() or 'pesquisa' in title.lower()) and self.is_valid_title(title):
+                        editais.append({
+                            'source': self.name,
+                            'title': title,
+                            'link': link,
+                            'description': description
+                        })
+            
+            # Fallback if specific classes are not found
+            if not editais:
+                for item in soup.find_all('a', href=True):
+                    text = item.get_text(strip=True)
+                    if ('chamada' in text.lower() or 'submissão' in text.lower()) and self.is_valid_title(text):
+                        link = item['href']
+                        if not link.startswith('http'):
+                            link = "https://www.gov.br" + link
+                        editais.append({
+                            'source': self.name,
+                            'title': text,
+                            'link': link,
+                            'description': text
+                        })
+
+            unique_editais = {e['title']: e for e in editais}.values()
+            return list(unique_editais)
+        except Exception as e:
+            logging.error(f"Error scraping modern CNPq portal: {e}")
+            return []
+
+
+class IfpeScraper(BaseScraper):
+    def __init__(self):
+        super().__init__("IFPE", "https://portal.ifpe.edu.br/noticias/")
+        self.urls = [
+            "https://portal.ifpe.edu.br/noticias/",
+            "https://portal.ifpe.edu.br/o-ifpe/pesquisa/editais/",
+            "https://portal.ifpe.edu.br/o-ifpe/extensao/editais/"
+        ]
+
+    def scrape(self):
+        logging.info(f"Scraping {self.name}...")
+        all_editais = []
+        for url in self.urls:
+            try:
+                response = requests.get(url, timeout=30)
+                response.raise_for_status()
+                soup = BeautifulSoup(response.content, 'html.parser')
+                
+                # IFPE news focusing on academic events and calls
+                for item in soup.find_all(['h2', 'h3', 'a', 'p']):
+                    text = item.get_text(strip=True)
+                    if any(kw in text.lower() for kw in ['chamada', 'submissão', 'evento', 'congresso', 'seminário', 'call for papers']) and self.is_valid_title(text):
+                        link_tag = item if item.name == 'a' else item.find('a', href=True)
+                        if not link_tag and item.parent.name == 'a':
+                            link_tag = item.parent
+                        
+                        link = link_tag['href'] if link_tag and 'href' in link_tag.attrs else url
+                        if link and not link.startswith('http'):
+                            link = "https://portal.ifpe.edu.br" + link
+                            
+                        all_editais.append({
+                            'source': self.name,
+                            'title': text[:200],
+                            'link': link,
+                            'description': text
+                        })
+            except Exception as e:
+                logging.error(f"Error scraping {self.name} URL {url}: {e}")
+        
+        unique_editais = {e['title']: e for e in all_editais}.values()
+        return list(unique_editais)
+
+class EducompScraper(BaseScraper):
+    def __init__(self):
+        super().__init__("Educomp", "https://www.educompbrasil.org/simposio/2025/")
+
+    def scrape(self):
+        logging.info(f"Scraping {self.name}...")
+        try:
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+            }
+            response = requests.get(self.url, headers=headers, timeout=30)
+            response.raise_for_status()
+            soup = BeautifulSoup(response.content, 'html.parser')
+            
+            editais = []
+            # Look for relevant sections, like calls for papers or important dates
+            for section in soup.find_all(['h2', 'h3', 'p']):
+                text = section.get_text(strip=True)
+                if 'chamada' in text.lower() or 'submissão' in text.lower() or 'datas importantes' in text.lower():
+                    editais.append({
+                        'source': self.name,
+                        'title': text[:150],
+                        'link': self.url,
+                        'description': text
+                    })
+            
+            unique_editais = {e['title']: e for e in editais}.values()
+            return list(unique_editais)
+        except Exception as e:
+            logging.error(f"Error scraping {self.name}: {e}")
+            return []
+
+class ConnepiScraper(BaseScraper):
+    def __init__(self):
+        super().__init__("CONNEPI", "https://connepi.edu.br/")
+
+    def scrape(self):
+        logging.info(f"Scraping {self.name}...")
+        try:
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+            }
+            from requests.exceptions import ConnectionError, Timeout
+            try:
+                response = requests.get(self.url, headers=headers, timeout=10)
+                response.raise_for_status()
+                soup = BeautifulSoup(response.content, 'html.parser')
+                
+                editais = []
+                # Look for submission deadlines or calls
+                for section in soup.find_all(['h1', 'h2', 'h3', 'p', 'a']):
+                    text = section.get_text(strip=True)
+                    if any(kw in text.lower() for kw in ['chamada', 'submissão', 'datas', 'edital', 'cronograma']):
+                        if self.is_valid_title(text):
+                            link_tag = section if section.name == 'a' else section.find('a', href=True)
+                            link = link_tag['href'] if (link_tag and 'href' in link_tag.attrs) else self.url
+                            if not link.startswith('http'): link = self.url + link
+
+                            editais.append({
+                                'source': self.name,
+                                'title': text[:150],
+                                'link': link,
+                                'description': text
+                            })
+                
+                unique_editais = {e['title']: e for e in editais}.values()
+                return list(unique_editais)
+            except (ConnectionError, Timeout) as e:
+                logging.warning(f"Skipping CONNEPI — site inacessível: {e}")
+                return []
+            except Exception as e:
+                logging.error(f"Erro inesperado ao scraper CONNEPI: {e}")
+                return []
+        except Exception as e:
+            logging.error(f"Error initializing {self.name} scraper: {e}")
+            return []
+
+if __name__ == "__main__":
+    # Test scrapers
+    facepe = FacepeScraper()
+    cnpq = CnpqScraper()
+    
+    # print(facepe.scrape()[:2])
+    # print(cnpq.scrape()[:2])
